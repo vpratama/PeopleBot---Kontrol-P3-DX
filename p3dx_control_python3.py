@@ -23,6 +23,10 @@ load_dotenv()
 
 # Read VERBOSE from VERBOSE_SONAR in .env
 VERBOSE = os.getenv('VERBOSE_SONAR', 'true').lower() in ('1', 'true', 'yes', 'on')
+# --- BATAS KECEPATAN STATIS PER RODA ---
+MIN_SPEED = -50
+MAX_SPEED = 50
+# ---------------------------------------
 
 
 def hexdump(b: bytes | bytearray) -> str:
@@ -35,7 +39,8 @@ def _stomp_escape(value: str) -> str:
 
 
 def _stomp_connect(ws, user, password, vhost):
-    ws.send('CONNECT\naccept-version:1.2\nheart-beat:0,0\n'
+    # PERBAIKAN 1: Mengubah heart-beat menjadi 10000,10000 agar kompatibel dengan RabbitMQ 4.x
+    ws.send('CONNECT\naccept-version:1.2\nheart-beat:10000,10000\n'
             f'host:{_stomp_escape(vhost)}\nlogin:{_stomp_escape(user)}\n'
             f'passcode:{_stomp_escape(password)}\n\n\x00')
     response = ws.recv()
@@ -102,7 +107,11 @@ class SensorMqttPublisher:
             os.getenv('RABBITMQ_PASSWORD', 'guest'),
         )
         self.client.ws_set_options(path=self.path)
-        self.client.tls_set(ca_certs=certifi.where())
+        
+        # PERBAIKAN 2: Hanya gunakan SSL/TLS jika bukan localhost
+        if self.host not in ('localhost', '127.0.0.1'):
+            self.client.tls_set(ca_certs=certifi.where())
+            
         self.client.connect(self.host, self.port, keepalive=60)
         self.client.loop_start()
 
@@ -115,7 +124,7 @@ class SensorMqttPublisher:
             raise ConnectionError(f'RabbitMQ MQTT connection was rejected (code {result}).')
 
         print(
-            f'[MQTT] Connected to wss://{self.host}:{self.port}{self.path}; topic={self.topic}',
+            f'[MQTT] Connected to {"wss" if self.host not in ("localhost", "127.0.0.1") else "ws"}://{self.host}:{self.port}{self.path}; topic={self.topic}',
             flush=True,
         )
 
@@ -476,9 +485,10 @@ def main():
                     )
                     _stomp_connect(ws, rabbitmq_user, rabbitmq_password, rabbitmq_vhost)
                     ws.settimeout(1)
+                    # PERBAIKAN 3: Tambahkan receipt untuk memastikan server mengonfirmasi
                     ws.send(
                         f'SUBSCRIBE\nid:peoplebot-control\ndestination:/amq/queue/{rabbitmq_queue}'
-                        '\nack:auto\n\n\x00'
+                        '\nack:auto\nreceipt:sub-1\n\n\x00'
                     )
                     if not announced_subscription:
                         print(
@@ -494,7 +504,9 @@ def main():
                         except websocket.WebSocketTimeoutException:
                             continue
                         if not chunk:
-                            raise ConnectionError('Web STOMP connection closed')
+                            # PERBAIKAN 4: Tampilkan alasan jika koneksi ditutup server
+                            reason = getattr(ws, 'close_reason', 'No reason provided')
+                            raise ConnectionError(f'Web STOMP connection closed. Reason: {reason}')
                         if isinstance(chunk, bytes):
                             chunk = chunk.decode('utf-8', errors='replace')
                         buffer += chunk
@@ -506,14 +518,23 @@ def main():
                             if command == 'MESSAGE':
                                 message = body.rstrip('\r\n')
                                 print(f'[RABBITMQ] Received: {message}', flush=True)
-                                if serial_simulation:
-                                    continue
                                 try:
                                     values = message.split(',')
                                     if len(values) == 2:
-                                        state['left'], state['right'] = map(int, values)
+                                        # Ambil nilai asli
+                                        raw_left, raw_right = map(int, values)
+                                        
+                                        # Terapkan batas statis
+                                        state['left'] = max(MIN_SPEED, min(raw_left, MAX_SPEED))
+                                        state['right'] = max(MIN_SPEED, min(raw_right, MAX_SPEED))
+                                        
+                                        if serial_simulation:
+                                            print(f"  -> Dibatasi menjadi: Left={state['left']}, Right={state['right']}", flush=True)
+                                            continue
                                 except ValueError as e:
                                     print(f"Error parsing message: {e}")
+                            elif command == 'RECEIPT':
+                                print(f'[RABBITMQ] Subscription confirmed (receipt: {headers.get("receipt-id")})', flush=True)
                             elif command == 'ERROR':
                                 raise ConnectionError(
                                     f"Web STOMP broker error: {body.strip()}"
@@ -526,7 +547,6 @@ def main():
                             pass
                         break
                 except Exception as e:
-                    # Keep the main control loop running and report reconnect issues.
                     if not state['should_quit']:
                         print(
                             f'RabbitMQ Web STOMP error: {e}; retrying in 2 seconds.',
