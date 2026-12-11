@@ -23,11 +23,23 @@ load_dotenv()
 
 # Read VERBOSE from VERBOSE_SONAR in .env
 VERBOSE = os.getenv('VERBOSE_SONAR', 'true').lower() in ('1', 'true', 'yes', 'on')
-# --- BATAS KECEPATAN STATIS PER RODA ---
+
+# --- KONFIGURASI BATAS KECEPATAN STATIS ---
 MIN_SPEED = -50
 MAX_SPEED = 50
-# ---------------------------------------
+# ------------------------------------------
 
+# --- KONFIGURASI PID UNTUK PERLAMBATAN (REM) ---
+PID_KP = float(os.getenv('PID_KP', '0.8'))
+PID_KI = float(os.getenv('PID_KI', '0.05'))
+PID_KD = float(os.getenv('PID_KD', '0.1'))
+# Batas maksimum perubahan kecepatan per siklus (mencegah lonjakan)
+MAX_ACCEL = 5.0  # unit per 50ms (sesuaikan dengan skala robot)
+# ------------------------------------------------
+
+# --- KONFIGURASI DETEKSI TABRAKAN ---
+COLLISION_DISTANCE = 20  # cm (jika sensor < ini, dianggap tabrakan)
+# -------------------------------------
 
 def hexdump(b: bytes | bytearray) -> str:
     """Return a hex string for bytes/bytearray."""
@@ -39,7 +51,6 @@ def _stomp_escape(value: str) -> str:
 
 
 def _stomp_connect(ws, user, password, vhost):
-    # PERBAIKAN 1: Mengubah heart-beat menjadi 10000,10000 agar kompatibel dengan RabbitMQ 4.x
     ws.send('CONNECT\naccept-version:1.2\nheart-beat:10000,10000\n'
             f'host:{_stomp_escape(vhost)}\nlogin:{_stomp_escape(user)}\n'
             f'passcode:{_stomp_escape(password)}\n\n\x00')
@@ -52,7 +63,6 @@ def _stomp_connect(ws, user, password, vhost):
 
 
 def _stomp_headers(frame):
-    # STOMP heartbeats are bare line feeds and may appear between frames.
     frame = frame.replace('\r\n', '\n').lstrip('\r\n')
     lines = frame.split('\n')
     headers = {}
@@ -72,7 +82,6 @@ def parse_sensor_readings(raw_data):
             raw_data = raw_data.decode('ascii')
         except UnicodeDecodeError:
             return None
-
     fields = str(raw_data).strip().split(',')
     if len(fields) != 8:
         return None
@@ -82,9 +91,65 @@ def parse_sensor_readings(raw_data):
         return None
 
 
-class SensorMqttPublisher:
-    """Publish sensor CSV payloads to the RabbitMQ Web MQTT endpoint."""
+# --- KELAS PID CONTROLLER UNTUK PERLAMBATAN REM ---
+class PIDController:
+    def __init__(self, kp, ki, kd, setpoint=0):
+        self.kp = kp
+        self.ki = ki
+        self.kd = kd
+        self.setpoint = setpoint
+        self.integral = 0.0
+        self.prev_error = 0.0
+        self.last_time = time.time()
 
+    def compute(self, measured_value, dt=None):
+        if dt is None:
+            now = time.time()
+            dt = now - self.last_time
+            self.last_time = now
+        if dt <= 0:
+            return 0.0
+        error = self.setpoint - measured_value
+        self.integral += error * dt
+        derivative = (error - self.prev_error) / dt
+        output = self.kp * error + self.ki * self.integral + self.kd * derivative
+        self.prev_error = error
+        return output
+
+    def reset(self):
+        self.integral = 0.0
+        self.prev_error = 0.0
+        self.last_time = time.time()
+
+    def set_setpoint(self, sp):
+        self.setpoint = sp
+        # Reset integral agar tidak terjadi windup saat target berubah drastis
+        self.integral = 0.0
+
+
+# --- KELAS SPEED RAMP UNTUK MEMBATASI PERUBAHAN KECEPATAN (ANTI-NJEGLEK) ---
+class SpeedRamp:
+    def __init__(self, max_accel):
+        self.max_accel = max_accel
+        self.current = 0.0
+
+    def update(self, target, dt):
+        max_change = self.max_accel * dt
+        diff = target - self.current
+        if diff > max_change:
+            self.current += max_change
+        elif diff < -max_change:
+            self.current -= max_change
+        else:
+            self.current = target
+        return self.current
+
+    def reset(self):
+        self.current = 0.0
+# -------------------------------------------------------------------------
+
+
+class SensorMqttPublisher:
     def __init__(self):
         self.host = os.getenv('RABBITMQ_MQTT_HOST', 'mqtt.luminaire.software')
         self.port = int(os.getenv('RABBITMQ_MQTT_PORT', '443'))
@@ -107,11 +172,8 @@ class SensorMqttPublisher:
             os.getenv('RABBITMQ_PASSWORD', 'guest'),
         )
         self.client.ws_set_options(path=self.path)
-        
-        # PERBAIKAN 2: Hanya gunakan SSL/TLS jika bukan localhost
         if self.host not in ('localhost', '127.0.0.1'):
             self.client.tls_set(ca_certs=certifi.where())
-            
         self.client.connect(self.host, self.port, keepalive=60)
         self.client.loop_start()
 
@@ -159,7 +221,6 @@ class SensorMqttPublisher:
             pass
 
 
-# Platform-specific non-blocking keyboard input imports
 if platform.system() == "Windows":
     import msvcrt
 else:
@@ -179,8 +240,7 @@ class P3DXRobot:
         self.connected = False
         self.reader_thread = None
         self.reader_running = False
-        
-        # RabbitMQ Web STOMP publisher and thread safety lock
+
         self.rabbit_conn = None
         self.rabbit_queue = os.getenv('RABBITMQ_QUEUE_TERMINAL', 'terminal')
         self.rabbit_lock = threading.Lock()
@@ -216,7 +276,6 @@ class P3DXRobot:
         with self.lock:
             self.ser.write(sent_bytes)
 
-        # Publish send event to RabbitMQ (best-effort)
         try:
             self._publish_terminal_event('send', sent_bytes)
         except Exception:
@@ -228,18 +287,17 @@ class P3DXRobot:
             self._init_rabbit_publisher()
         except Exception:
             pass
-            
+
         for sync_cmd in (0, 1, 2):
             self._send_packet(sync_cmd)
             time.sleep(0.1)
-            
+
         self._send_packet(1)
         time.sleep(0.1)
         self._send_packet(4, arg_type=0x3B, arg_val=1)
         self.connected = True
         print("Robot connected and motors enabled.")
-        
-        # Start background reader thread
+
         try:
             self.start_reader()
         except Exception:
@@ -260,16 +318,15 @@ class P3DXRobot:
     def disconnect(self):
         self.running = False
         self.reader_running = False
-        
+
         if self.reader_thread and self.reader_thread.is_alive():
             self.reader_thread.join(timeout=0.5)
-            
+
         if self.connected:
             self._send_packet(2)
-            
+
         self.ser.close()
-        
-        # Thread-safe Web STOMP connection cleanup
+
         with self.rabbit_lock:
             try:
                 if self.rabbit_conn:
@@ -281,7 +338,6 @@ class P3DXRobot:
                 self.rabbit_conn = None
 
     def start_reader(self):
-        """Start a background thread that reads serial input."""
         if self.reader_thread:
             return
         self.reader_running = True
@@ -305,7 +361,6 @@ class P3DXRobot:
         self.reader_thread.start()
 
     def _consume_sensor_data(self, data: bytes | bytearray):
-        """Extract complete eight-value CSV sensor lines from serial input."""
         if self.sensor_callback is None:
             return
 
@@ -323,24 +378,24 @@ class P3DXRobot:
             if readings is not None:
                 self.sensor_callback(readings)
 
-        # Binary robot packets can contain arbitrary bytes; discard an
-        # incomplete/non-CSV sequence before the buffer grows without bound.
         if len(self.sensor_buffer) > 4096:
             self.sensor_buffer.clear()
 
     def _init_rabbit_publisher(self):
-        """Initialize a RabbitMQ Web STOMP connection."""
         url = os.getenv('RABBITMQ_WS_URL', 'ws://localhost:15674/ws')
         user = os.getenv('RABBITMQ_USER', 'guest')
         password = os.getenv('RABBITMQ_PASSWORD', 'guest')
         vhost = os.getenv('RABBITMQ_VHOST', '/')
         queue = os.getenv('RABBITMQ_QUEUE_TERMINAL', self.rabbit_queue)
         if self.rabbit_conn:
-            try: self.rabbit_conn.close()
-            except Exception: pass
+            try:
+                self.rabbit_conn.close()
+            except Exception:
+                pass
             self.rabbit_conn = None
         try:
-            conn = websocket.create_connection(url, timeout=5, subprotocols=['v12.stomp'], sslopt={'ca_certs': certifi.where()})
+            conn = websocket.create_connection(url, timeout=5, subprotocols=['v12.stomp'],
+                                               sslopt={'ca_certs': certifi.where()})
             _stomp_connect(conn, user, password, vhost)
             self.rabbit_conn = conn
             self.rabbit_queue = queue
@@ -363,8 +418,10 @@ class P3DXRobot:
         except Exception as e:
             print(f"Terminal publish error: {e}")
             with self.rabbit_lock:
-                try: self.rabbit_conn.close()
-                except Exception: pass
+                try:
+                    self.rabbit_conn.close()
+                except Exception:
+                    pass
                 self.rabbit_conn = None
 
 
@@ -374,7 +431,6 @@ def get_key_nonblocking():
             return msvcrt.getch().decode('utf-8', errors='ignore')
         return None
 
-    # No controlling terminal (e.g. running as a boot service): no key input.
     try:
         if sys.stdin is None or not sys.stdin.isatty():
             return None
@@ -437,9 +493,28 @@ def main():
     sensor_simulation = os.getenv('SENSOR_SIMULATION', 'true').strip().lower() in (
         '1', 'true', 'yes', 'on'
     )
+
     robot = None
     sensor_publisher = None
-    state = {'left': 0, 'right': 0, 'should_quit': False}
+    # State utama, ditambah variabel untuk PID dan tabrakan
+    state = {
+        'left': 0,
+        'right': 0,
+        'should_quit': False,
+        'collision': False,  # True jika terdeteksi tabrakan
+        'emergency_stop': False,  # True jika mode berhenti darurat
+    }
+
+    # Inisialisasi PID dan Speed Ramp untuk roda kiri dan kanan
+    # Setpoint awal 0, nanti diatur setiap ada perintah masuk
+    pid_left = PIDController(PID_KP, PID_KI, PID_KD, setpoint=0)
+    pid_right = PIDController(PID_KP, PID_KI, PID_KD, setpoint=0)
+    ramp_left = SpeedRamp(MAX_ACCEL)
+    ramp_right = SpeedRamp(MAX_ACCEL)
+
+    # Target kecepatan (diisi dari perintah remote)
+    target_left = 0
+    target_right = 0
 
     try:
         try:
@@ -448,22 +523,12 @@ def main():
             print(f'[MQTT] Sensor publisher unavailable: {e}', flush=True)
 
         if serial_simulation:
-            print(
-                'SERIAL_SIMULATION=true: serial is disabled; '
-                'RabbitMQ messages will be printed.',
-                flush=True,
-            )
+            print('SERIAL_SIMULATION=true: serial is disabled; RabbitMQ messages will be printed.', flush=True)
         else:
             sensor_callback = None
             if sensor_publisher is not None and not sensor_simulation:
-                sensor_callback = lambda readings: sensor_publisher.publish(
-                    readings, wait_for_delivery=False
-                )
-            robot = P3DXRobot(
-                port=serial_port,
-                baudrate=serial_baudrate,
-                sensor_callback=sensor_callback,
-            )
+                sensor_callback = lambda readings: sensor_publisher.publish(readings, wait_for_delivery=False)
+            robot = P3DXRobot(port=serial_port, baudrate=serial_baudrate, sensor_callback=sensor_callback)
             robot.connect()
 
         print("\nP3-DX RabbitMQ Control Started")
@@ -472,6 +537,40 @@ def main():
         print(f"RabbitMQ Web STOMP: {rabbitmq_ws_url}")
         print("Press Z to quit\n")
 
+        # --- FUNGSI UNTUK MEMPROSES PERINTAH DARI REMOTE ---
+        def process_command(message):
+            nonlocal target_left, target_right
+            msg = message.strip()
+            # Cek perintah RESET
+            if msg.upper() == 'RESET':
+                state['collision'] = False
+                state['emergency_stop'] = False
+                target_left = 0
+                target_right = 0
+                if robot:
+                    robot.stop()
+                print("[KONTROL] Tabrakan di-reset. Robot siap bergerak kembali.", flush=True)
+                return
+
+            # Format perintah: left,right
+            try:
+                values = msg.split(',')
+                if len(values) == 2:
+                    raw_left = int(values[0])
+                    raw_right = int(values[1])
+
+                    # Terapkan batas kecepatan statis
+                    clamped_left = max(MIN_SPEED, min(raw_left, MAX_SPEED))
+                    clamped_right = max(MIN_SPEED, min(raw_right, MAX_SPEED))
+
+                    # Set target untuk PID
+                    target_left = clamped_left
+                    target_right = clamped_right
+                    print(f"[KONTROL] Perintah diterima: L={clamped_left}, R={clamped_right}", flush=True)
+            except ValueError:
+                print(f"[KONTROL] Format perintah salah: {msg}", flush=True)
+
+        # --- THREAD KONSUMEN RABBITMQ ---
         def rabbitmq_consumer():
             announced_subscription = False
             while not state['should_quit']:
@@ -485,16 +584,12 @@ def main():
                     )
                     _stomp_connect(ws, rabbitmq_user, rabbitmq_password, rabbitmq_vhost)
                     ws.settimeout(1)
-                    # PERBAIKAN 3: Tambahkan receipt untuk memastikan server mengonfirmasi
                     ws.send(
                         f'SUBSCRIBE\nid:peoplebot-control\ndestination:/amq/queue/{rabbitmq_queue}'
                         '\nack:auto\nreceipt:sub-1\n\n\x00'
                     )
                     if not announced_subscription:
-                        print(
-                            f'Subscribed to RabbitMQ Web STOMP queue: {rabbitmq_queue}',
-                            flush=True,
-                        )
+                        print(f'Subscribed to RabbitMQ Web STOMP queue: {rabbitmq_queue}', flush=True)
                         announced_subscription = True
 
                     buffer = ''
@@ -504,7 +599,6 @@ def main():
                         except websocket.WebSocketTimeoutException:
                             continue
                         if not chunk:
-                            # PERBAIKAN 4: Tampilkan alasan jika koneksi ditutup server
                             reason = getattr(ws, 'close_reason', 'No reason provided')
                             raise ConnectionError(f'Web STOMP connection closed. Reason: {reason}')
                         if isinstance(chunk, bytes):
@@ -518,27 +612,11 @@ def main():
                             if command == 'MESSAGE':
                                 message = body.rstrip('\r\n')
                                 print(f'[RABBITMQ] Received: {message}', flush=True)
-                                try:
-                                    values = message.split(',')
-                                    if len(values) == 2:
-                                        # Ambil nilai asli
-                                        raw_left, raw_right = map(int, values)
-                                        
-                                        # Terapkan batas statis
-                                        state['left'] = max(MIN_SPEED, min(raw_left, MAX_SPEED))
-                                        state['right'] = max(MIN_SPEED, min(raw_right, MAX_SPEED))
-                                        
-                                        if serial_simulation:
-                                            print(f"  -> Dibatasi menjadi: Left={state['left']}, Right={state['right']}", flush=True)
-                                            continue
-                                except ValueError as e:
-                                    print(f"Error parsing message: {e}")
+                                process_command(message)
                             elif command == 'RECEIPT':
                                 print(f'[RABBITMQ] Subscription confirmed (receipt: {headers.get("receipt-id")})', flush=True)
                             elif command == 'ERROR':
-                                raise ConnectionError(
-                                    f"Web STOMP broker error: {body.strip()}"
-                                )
+                                raise ConnectionError(f"Web STOMP broker error: {body.strip()}")
 
                     if state['should_quit']:
                         try:
@@ -548,10 +626,7 @@ def main():
                         break
                 except Exception as e:
                     if not state['should_quit']:
-                        print(
-                            f'RabbitMQ Web STOMP error: {e}; retrying in 2 seconds.',
-                            flush=True,
-                        )
+                        print(f'RabbitMQ Web STOMP error: {e}; retrying in 2 seconds.', flush=True)
                         time.sleep(2)
                 finally:
                     if ws is not None:
@@ -565,45 +640,85 @@ def main():
                 robot.pulse()
                 time.sleep(1.0)
 
+        # --- THREAD UTAMA UNTUK PID & KONTROL MOTOR ---
+        def control_loop():
+            nonlocal target_left, target_right
+            last_time = time.time()
+            while not state['should_quit']:
+                now = time.time()
+                dt = now - last_time
+                if dt < 0.05:  # Siklus kontrol 50ms (20Hz)
+                    time.sleep(0.01)
+                    continue
+                last_time = now
+
+                if state['emergency_stop']:
+                    # Jika emergency stop, matikan motor dan lewati PID
+                    if robot:
+                        robot.stop()
+                    time.sleep(0.05)
+                    continue
+
+                # Hitung output PID berdasarkan target dan kecepatan saat ini (diramp)
+                # Karena belum ada feedback kecepatan asli, kita gunakan ramp sebagai 'measured'
+                ramp_target_left = ramp_left.update(target_left, dt)
+                ramp_target_right = ramp_right.update(target_right, dt)
+
+                # PID mengoreksi error antara setpoint (target) dan ramp (posisi saat ini)
+                # Output PID akan ditambahkan ke ramp untuk mendapatkan perintah final
+                pid_left.set_setpoint(target_left)
+                pid_right.set_setpoint(target_right)
+                corr_left = pid_left.compute(ramp_left.current, dt)
+                corr_right = pid_right.compute(ramp_right.current, dt)
+
+                final_left = ramp_left.current + corr_left
+                final_right = ramp_right.current + corr_right
+
+                # Batasi final agar tidak melebihi MAX_SPEED
+                final_left = max(MIN_SPEED, min(final_left, MAX_SPEED))
+                final_right = max(MIN_SPEED, min(final_right, MAX_SPEED))
+
+                # Konversi per-roda ke linear & angular (untuk differential drive)
+                # v = (v_r + v_l) / 2
+                # omega = (v_r - v_l) / wheelbase (kita gunakan pembagi 2 sebagai aproksimasi)
+                linear_vel = int((final_left + final_right) / 2)
+                angular_vel = int((final_right - final_left) / 2)
+
+                if robot:
+                    if abs(linear_vel) > 0 or abs(angular_vel) > 0:
+                        robot.set_velocity(linear_vel)
+                        robot.set_rot_velocity(angular_vel)
+                    else:
+                        robot.stop()
+                else:
+                    # Mode simulasi: cetak perintah yang akan dikirim
+                    if abs(linear_vel) > 0 or abs(angular_vel) > 0:
+                        print(f"[SIM] Kirim ke motor: linear={linear_vel}, angular={angular_vel} (L={final_left:.1f}, R={final_right:.1f})", flush=True)
+                    else:
+                        print(f"[SIM] Motor berhenti (L=0, R=0)", flush=True)
+
+                time.sleep(0.05)
+
+        # Jalankan thread-thread
         threading.Thread(target=rabbitmq_consumer, daemon=True).start()
+        threading.Thread(target=control_loop, daemon=True).start()
         if sensor_publisher is not None:
             if sensor_simulation:
                 print('[SENSOR] Publishing simulated readings to MQTT topic.', flush=True)
-                threading.Thread(
-                    target=_simulate_sensor_data,
-                    args=(sensor_publisher, state),
-                    daemon=True,
-                ).start()
+                threading.Thread(target=_simulate_sensor_data, args=(sensor_publisher, state), daemon=True).start()
             elif robot is None:
-                threading.Thread(
-                    target=_read_sensor_serial,
-                    args=(serial_port, serial_baudrate, sensor_publisher, state),
-                    daemon=True,
-                ).start()
+                threading.Thread(target=_read_sensor_serial, args=(serial_port, serial_baudrate, sensor_publisher, state), daemon=True).start()
         if robot is not None:
             threading.Thread(target=watchdog, daemon=True).start()
 
+        # Loop utama untuk keyboard (quit 'Z')
         while not state['should_quit']:
             key = get_key_nonblocking()
             if key is not None and key.lower() == 'z':
                 state['should_quit'] = True
                 break
-
-            if robot is not None:
-                left_motor_vel = state['left']
-                right_motor_vel = state['right']
-                if left_motor_vel == right_motor_vel:
-                    linear_vel, angular_vel = left_motor_vel, 0
-                else:
-                    linear_vel = 0
-                    angular_vel = (right_motor_vel - left_motor_vel) // 2
-
-                if linear_vel or angular_vel:
-                    robot.set_velocity(linear_vel)
-                    robot.set_rot_velocity(angular_vel)
-                else:
-                    robot.stop()
             time.sleep(0.05)
+
     except KeyboardInterrupt:
         print("\nShutdown requested...")
     except Exception as e:
